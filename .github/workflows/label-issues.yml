@@ -1,0 +1,161 @@
+# Parse the Priority / Request Type / Related Tool fields from the
+# markdown table in issues submitted via the HOT Tech Roadmap form,
+# apply matching labels (priority:*, type:*, repo:*), and auto-assign
+# the appropriate maintainer for the tool.
+#
+# - Skips silently if the parsed value doesn't match an existing repo label.
+# - On edits, strips stale labels in each category so priority changes flip.
+# - Auto-assignment only runs on `opened` so maintainers can reassign freely.
+
+name: 🏷️ Issue Parse Labels
+
+on:
+  issues:
+    types: [opened, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  parse-labels:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            // Skip edits that didn't touch the body
+            if (context.payload.action === 'edited') {
+              const changes = context.payload.changes || {};
+              if (!changes.body) {
+                core.info('Body unchanged; skipping.');
+                return;
+              }
+            }
+
+            const body = context.payload.issue.body || '';
+
+            const parseField = (field) => {
+              const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const re = new RegExp(
+                `\\|\\s*\\*{0,2}${escaped}\\*{0,2}\\s*\\|\\s*([^|\\n]+?)\\s*\\|`,
+                'i',
+              );
+              const m = body.match(re);
+              return m ? m[1].trim() : null;
+            };
+
+            const slugify = (s) =>
+              s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+
+            // Form option -> repo:* slug. Falls back to slugify(name).
+            const toolMap = {
+              'tasking manager': 'tm',
+              'openaerialmap': 'oam',
+              'open aerial map': 'oam',
+              'dronetm': 'drone-tm',
+              'fieldtm': 'field-tm',
+              'data export': 'export-tool',
+              'hot portal': 'portal',
+              // fAIr, ChatMap, uMap fall through to slugify: fair, chatmap, umap
+            };
+
+            // Form option -> priority:* slug. Falls back to slugify(name).
+            // Form emits "Urgent" but the repo uses `priority:critical`.
+            const priorityMap = {
+              'urgent': 'critical',
+            };
+
+            // repo:* slug -> GitHub handle(s) to auto-assign on new issues.
+            const assigneeMap = {
+              'tm': ['ramyaragupathy'],
+              'fair': ['omranlm'],
+              'oam': ['cgiovando'],
+              'drone-tm': ['zestyping'],
+              'field-tm': ['spwoodcock'],
+              'chatmap': ['emi420'],
+              'umap': ['emi420'],
+              'export-tool': ['spwoodcock'],
+              'portal': ['emi420'],
+            };
+
+            const resolveToolSlug = (tool) => {
+              const key = tool.toLowerCase().trim();
+              return toolMap[key] ?? slugify(tool);
+            };
+
+            const resolvePrioritySlug = (p) => {
+              const key = p.toLowerCase().trim();
+              return priorityMap[key] ?? slugify(p);
+            };
+
+            const priority = parseField('Priority');
+            const requestType = parseField('Request Type');
+            const relatedTool = parseField('Related Tool');
+
+            const desired = {};
+            if (priority) desired['priority:'] = `priority:${resolvePrioritySlug(priority)}`;
+            if (requestType) desired['type:'] = `type:${slugify(requestType)}`;
+            const toolSlug = (relatedTool && relatedTool.toLowerCase().trim() !== 'other')
+              ? resolveToolSlug(relatedTool)
+              : null;
+            if (toolSlug) desired['repo:'] = `repo:${toolSlug}`;
+
+            core.info(`Parsed: ${JSON.stringify(desired)}`);
+
+            // Fetch existing repo labels so we skip any that aren't defined.
+            const repoLabels = await github.paginate(
+              github.rest.issues.listLabelsForRepo,
+              { owner: context.repo.owner, repo: context.repo.repo, per_page: 100 },
+            );
+            const validLabels = new Set(repoLabels.map((l) => l.name));
+
+            const currentLabels = (context.payload.issue.labels || []).map((l) => l.name);
+
+            for (const [prefix, target] of Object.entries(desired)) {
+              // Only touch labels in this category if the new target actually exists.
+              if (!validLabels.has(target)) {
+                core.warning(`Label "${target}" not defined in repo; leaving existing ${prefix}* labels intact.`);
+                continue;
+              }
+
+              // Strip stale labels in this category (different value, same prefix).
+              const stale = currentLabels.filter(
+                (l) => l.startsWith(prefix) && l !== target,
+              );
+              for (const label of stale) {
+                await github.rest.issues
+                  .removeLabel({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    issue_number: context.issue.number,
+                    name: label,
+                  })
+                  .catch((e) => core.warning(`Failed to remove ${label}: ${e.message}`));
+              }
+
+              if (currentLabels.includes(target)) continue;
+
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                labels: [target],
+              });
+            }
+
+            // Auto-assign on opened only, so manual reassignment on later edits sticks.
+            if (context.payload.action === 'opened' && toolSlug) {
+              const assignees = assigneeMap[toolSlug];
+              if (assignees && assignees.length) {
+                await github.rest.issues
+                  .addAssignees({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    issue_number: context.issue.number,
+                    assignees,
+                  })
+                  .catch((e) => core.warning(`Failed to assign ${assignees.join(', ')}: ${e.message}`));
+              } else {
+                core.info(`No assignee mapping for repo:${toolSlug}; skipping auto-assign.`);
+              }
+            }
